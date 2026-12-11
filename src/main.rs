@@ -1342,11 +1342,26 @@ fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+// Decodes BYTES, never string slices. `s` is a signature field straight off
+// the wire, so it can hold anything a JSON string can, and cutting a &str at
+// a fixed byte offset panics when the cut lands inside a multi-byte
+// character. A panic here is not an error path: the release profile is
+// `panic = "abort"`. Hex digits in either case are taken, as they always
+// were; nothing else is (u8::from_str_radix also read "+f" as 15).
 fn hex_decode(s: &str) -> Result<Vec<u8>> {
-    if s.len() % 2 != 0 { bail!("odd-length hex"); }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| anyhow!("bad hex: {e}")))
+    fn nibble(b: u8) -> Result<u8> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => bail!("bad hex"),
+        }
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 { bail!("odd-length hex"); }
+    bytes
+        .chunks_exact(2)
+        .map(|pair| Ok(nibble(pair[0])? << 4 | nibble(pair[1])?))
         .collect()
 }
 
@@ -1624,5 +1639,48 @@ mod tests {
         // And the per-remote map must not have grown a tombstone per stranger
         // beyond the accepted ones (empty entries are pruned on the way out).
         assert!(l.per_remote.len() <= DM_GLOBAL_MAX);
+    }
+
+    // A signature field is a string off the wire, so it can hold anything a
+    // JSON string can. Every malformed one must come back as an error — for
+    // every kind of message — and never as a panic (see hex_decode).
+    #[test]
+    fn a_malformed_signature_is_an_error_never_a_panic() {
+        let sk = SecretKey::generate();
+        let from = sk.public().to_string();
+        let hostile_sigs = [
+            "a\u{e9}a".to_string(),                 // 4 bytes, even: a cut inside the é
+            "\u{e9}".repeat(64),                    // 128 bytes of two-byte characters
+            format!("{}\u{20ac}0", "ab".repeat(62)), // right length in bytes, a three-byte char near the end
+            "+f".repeat(64),                        // from_str_radix read "+f" as 15
+            "zz".repeat(64),
+            "ab".repeat(63),                        // too short
+            "abc".to_string(),                      // odd length
+            String::new(),
+        ];
+        for sig in &hostile_sigs {
+            // The holds beacon: nothing else is checked before the signature.
+            let holds = serde_json::to_vec(&HoldsBeacon {
+                v: 1, kind: "holds".into(), from: from.clone(), holds: vec![], sig: sig.clone(), n: 0,
+            }).unwrap();
+            assert!(verify_wire(&holds).is_err(), "holds beacon with sig {sig:?}");
+            // An announcement whose payload is otherwise valid.
+            let ann = serde_json::to_vec(&Announcement {
+                v: 1, from: from.clone(), payload: test_payload(), sig: sig.clone(), n: 0,
+            }).unwrap();
+            assert!(verify_wire(&ann).is_err(), "announcement with sig {sig:?}");
+        }
+    }
+
+    #[test]
+    fn hex_decode_takes_hex_and_nothing_else() {
+        assert_eq!(hex_decode("00ff10aB").unwrap(), vec![0x00, 0xff, 0x10, 0xab], "either case, as before");
+        assert_eq!(hex_decode("").unwrap(), Vec::<u8>::new());
+        for bad in ["0", "0g", "+f", "-1", " 1", "0x", "\u{e9}", "a\u{e9}a", "１２"] {
+            assert!(hex_decode(bad).is_err(), "{bad:?} is not hex");
+        }
+        // What every honest sender writes still round-trips.
+        let bytes: Vec<u8> = (0..=255).collect();
+        assert_eq!(hex_decode(&hex_encode(&bytes)).unwrap(), bytes);
     }
 }
