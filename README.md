@@ -77,6 +77,81 @@ noticed. Three guards now:
   recovery replays the whole stack; a seed's container restart policy does
   the same). Exit code 0 stays "clean" (stdin EOF / `shutdown`).
 
+## Plays topic (v1.4.3+)
+
+A second gossip topic, `mstream/discovery/plays/v1`, next to the catalog
+topic. A server that turned the feature on broadcasts one signed message
+when a listener starts a track, and servers that are watching keep a log of
+what they hear. It is a swarm of its own: a sidecar is on it only between
+`joinPlays` and `leavePlays`, and a node that never joins relays none of
+it. The community seeds sit on it from `mstream-discovery-seeds` v1.6.0, so
+the seed tickets a server already has are a way in.
+
+| Command | What it does |
+|---|---|
+| `joinPlays {bootstrap}` | Subscribes (tickets or bare ids, as for `join`). Called again, it feeds the new peers into the mesh, which is how a server re-joins after a quiet spell. |
+| `play {payload}` | Signs the payload with this node's key and clock and broadcasts it once. Answers `broadcast: true` with the current neighbor count, or `broadcast: false` with a `reason` of `not-joined` or `rate-limited`. |
+| `leavePlays` | Leaves the topic. A `joinPlays` within 5 seconds of it waits out the rest of those seconds first. |
+
+Do not use `leavePlays` followed by `joinPlays` to heal a quiet topic: call
+`joinPlays` again instead. A neighbor that sees the new join before the old
+goodbye takes the node in and then drops it, and the node goes on believing
+it has a neighbor that forwards it nothing. That is a limit of the gossip
+wire format; the 5-second wait makes it unlikely and cannot rule it out.
+
+Call `join` before `joinPlays`. The process's one liveness probe runs on the
+catalog topic and needs neighbors there; a node on the plays topic alone has
+none.
+
+Events: `play {from, ts, payload}`, `playsNeighbor {up, id}` and
+`playsNeighbors {reset}`. `status` gains a `plays` block: joined, neighbors,
+the age of the last message, and counters for what was sent, accepted and
+dropped. The catalog's own fields (`joined`, `neighbors`,
+`lastGossipAgeSecs`) keep meaning the catalog alone.
+
+**The payload is opaque to the sidecar.** It must be a JSON object and the
+whole message must fit 3072 bytes. Beyond that the server composes it and
+the server validates it on the way back in, so a new payload field never
+needs a sidecar release. What the sidecar does check, in this order:
+
+1. Size, envelope shape, `kind: "play"` and version.
+2. The author id is in its canonical form, 64 lowercase hex characters.
+   iroh also reads base32, and one key must not have two names.
+3. The signature, over `mstream-discovery-play-v1|<from>|<ts>|<payload text>`.
+   The payload text must then parse as a JSON object.
+4. Freshness: `ts`, the sender's clock, is within 30 minutes of this node's
+   clock, either way. This is what stops a captured play from being
+   broadcast again later. It is not a display time.
+5. Replays: the same signed play is forwarded once per run of this process,
+   however its envelope was re-dressed.
+6. Rate: per origin (a burst of 20, then one every 3 s) and in total (a
+   burst of 300, then 30 a second).
+
+Checks 4 to 6 drop quietly and count in `status.plays.dropped`; a clock that
+is far out shows up there as `stale`.
+
+What the server still has to do:
+
+- **Put a unique id in every payload and key its log on `(from, id)`.** The
+  replay cache is memory: after a restart of the sidecar, the plays of the
+  last half hour can arrive once more.
+- **Decide who gets room.** Identities are free. The total budget protects
+  the server from a flood, but a flood of valid plays from fresh keys can
+  fill it and crowd honest plays out while it lasts, and nothing at this
+  layer can tell the two apart.
+
+A sending server is held to a tighter budget than the per-origin one (a
+burst of 10, then one every 4 s), so in normal running its plays stay inside
+what receivers take from one origin.
+
+A node on an older sidecar, or one that never called `joinPlays`, is not on
+the topic. Given such a node as a bootstrap peer, iroh-gossip 0.102 answers
+the join with "left" and older versions do not answer at all; neither does
+harm. A node that leaves the topic while it keeps running is a different
+case for peers on the older gossip line (the seeds, at the time of writing):
+they keep it in their passive view and go on asking it, at a cost of a few
+messages, until its process exits.
+
 ## Compatibility contract (server ↔ sidecar)
 
 - The server **capability-probes before using newer RPCs**: it issues the
@@ -93,8 +168,8 @@ noticed. Three guards now:
   `fetch.maxBytes`, added in v1.0.4: pre-1.0.4 sidecars download uncapped
   and the server's post-download size check does the rejecting).
 - A change that breaks existing commands, events, or the signed wire formats
-  (announcements, holds beacons) requires at least a MINOR bump and a loud
-  release note. The wire formats carry their own `v` field and reject
+  (announcements, holds beacons, plays) requires at least a MINOR bump and a
+  loud release note. The wire formats carry their own `v` field and reject
   unknown versions.
 
 ## Developing
