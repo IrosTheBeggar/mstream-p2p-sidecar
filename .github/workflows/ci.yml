@@ -26,8 +26,10 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
 
-      # Unit tests (wire verification: forged signatures, impersonation,
-      # tampered holds) + the stdin-EOF integration test.
+      # Unit tests (wire verification for both topics: forged signatures,
+      # impersonation, tampered holds, replayed and stale plays) + the
+      # integration tests (stdin EOF, blob GC, and two real sidecars passing
+      # a play over the plays topic).
       - name: Tests
         run: cargo test --locked
 
